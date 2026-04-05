@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
+import { createRecording, finalizeRecording } from "@/lib/api"
+import { isOPFSAvailable } from "@/lib/opfs"
+import { uploadQueue } from "@/lib/upload-queue"
+
 const SAMPLE_RATE = 16000
 const BUFFER_SIZE = 4096
 
@@ -9,6 +13,7 @@ export interface WavChunk {
   url: string
   duration: number
   timestamp: number
+  chunkIndex: number
 }
 
 export type RecorderStatus = "idle" | "requesting" | "recording" | "paused"
@@ -43,7 +48,7 @@ function encodeWav(samples: Float32Array, sampleRate: number): Blob {
   view.setUint32(40, samples.length * 2, true)
 
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]))
+    const s = Math.max(-1, Math.min(1, samples[i] ?? 0))
     view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true)
   }
 
@@ -60,7 +65,7 @@ function resample(input: Float32Array, fromRate: number, toRate: number): Float3
     const low = Math.floor(srcIndex)
     const high = Math.min(low + 1, input.length - 1)
     const frac = srcIndex - low
-    output[i] = input[low] * (1 - frac) + input[high] * frac
+    output[i] = (input[low] ?? 0) * (1 - frac) + (input[high] ?? 0) * frac
   }
   return output
 }
@@ -72,6 +77,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
   const [chunks, setChunks] = useState<WavChunk[]>([])
   const [elapsed, setElapsed] = useState(0)
   const [stream, setStream] = useState<MediaStream | null>(null)
+  const [recordingId, setRecordingId] = useState<string | null>(null)
 
   const streamRef = useRef<MediaStream | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -83,13 +89,48 @@ export function useRecorder(options: UseRecorderOptions = {}) {
   const startTimeRef = useRef(0)
   const pausedElapsedRef = useRef(0)
   const statusRef = useRef<RecorderStatus>("idle")
+  const chunkIndexRef = useRef(0)
+  const recordingIdRef = useRef<string | null>(null)
 
   statusRef.current = status
+
+  const emitChunk = useCallback((merged: Float32Array) => {
+    const blob = encodeWav(merged, SAMPLE_RATE)
+    const url = URL.createObjectURL(blob)
+    const currentIndex = chunkIndexRef.current
+    chunkIndexRef.current++
+
+    const chunk: WavChunk = {
+      id: crypto.randomUUID(),
+      blob,
+      url,
+      duration: merged.length / SAMPLE_RATE,
+      timestamp: Date.now(),
+      chunkIndex: currentIndex,
+    }
+    setChunks((prev: WavChunk[]) => [...prev, chunk])
+
+    // Enqueue for OPFS save + upload
+    const currentRecordingId = recordingIdRef.current
+    if (currentRecordingId) {
+      uploadQueue.enqueue(
+        currentRecordingId,
+        currentIndex,
+        blob,
+        Math.round((merged.length / SAMPLE_RATE) * 1000),
+      ).catch((error: unknown) => {
+        console.error(`Failed to enqueue chunk ${currentIndex}:`, error)
+      })
+    }
+  }, [])
 
   const flushChunk = useCallback(() => {
     if (samplesRef.current.length === 0) return
 
-    const totalLen = samplesRef.current.reduce((n, b) => n + b.length, 0)
+    let totalLen = 0
+    for (const buf of samplesRef.current) {
+      totalLen += buf.length
+    }
     const merged = new Float32Array(totalLen)
     let offset = 0
     for (const buf of samplesRef.current) {
@@ -99,23 +140,20 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     samplesRef.current = []
     sampleCountRef.current = 0
 
-    const blob = encodeWav(merged, SAMPLE_RATE)
-    const url = URL.createObjectURL(blob)
-    const chunk: WavChunk = {
-      id: crypto.randomUUID(),
-      blob,
-      url,
-      duration: merged.length / SAMPLE_RATE,
-      timestamp: Date.now(),
-    }
-    setChunks((prev) => [...prev, chunk])
-  }, [])
+    emitChunk(merged)
+  }, [emitChunk])
 
   const start = useCallback(async () => {
     if (statusRef.current === "recording") return
 
     setStatus("requesting")
     try {
+      // Create recording session on server
+      const recording = await createRecording("mic")
+      setRecordingId(recording.id)
+      recordingIdRef.current = recording.id
+      chunkIndexRef.current = 0
+
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: deviceId
           ? { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true }
@@ -127,7 +165,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
       const processor = audioCtx.createScriptProcessor(BUFFER_SIZE, 1, 1)
       const nativeSampleRate = audioCtx.sampleRate
 
-      processor.onaudioprocess = (e) => {
+      processor.onaudioprocess = (e: AudioProcessingEvent) => {
         if (statusRef.current !== "recording") return
 
         const input = e.inputBuffer.getChannelData(0)
@@ -137,9 +175,11 @@ export function useRecorder(options: UseRecorderOptions = {}) {
         sampleCountRef.current += resampled.length
 
         if (sampleCountRef.current >= chunkThreshold) {
-          // flush synchronously from the collected buffers
-          const totalLen = samplesRef.current.reduce((n, b) => n + b.length, 0)
-          const merged = new Float32Array(totalLen)
+          let totalLength = 0
+          for (const buf of samplesRef.current) {
+            totalLength += buf.length
+          }
+          const merged = new Float32Array(totalLength)
           let off = 0
           for (const buf of samplesRef.current) {
             merged.set(buf, off)
@@ -148,16 +188,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
           samplesRef.current = []
           sampleCountRef.current = 0
 
-          const blob = encodeWav(merged, SAMPLE_RATE)
-          const url = URL.createObjectURL(blob)
-          const chunk: WavChunk = {
-            id: crypto.randomUUID(),
-            blob,
-            url,
-            duration: merged.length / SAMPLE_RATE,
-            timestamp: Date.now(),
-          }
-          setChunks((prev) => [...prev, chunk])
+          emitChunk(merged)
         }
       }
 
@@ -174,6 +205,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
       pausedElapsedRef.current = 0
       startTimeRef.current = Date.now()
       setElapsed(0)
+      setChunks([])
       setStatus("recording")
 
       timerRef.current = setInterval(() => {
@@ -186,17 +218,29 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     } catch {
       setStatus("idle")
     }
-  }, [deviceId, chunkThreshold])
+  }, [deviceId, chunkThreshold, emitChunk])
 
-  const stop = useCallback(() => {
+  const stop = useCallback(async () => {
     flushChunk()
 
     processorRef.current?.disconnect()
-    streamRef.current?.getTracks().forEach((t) => t.stop())
+    for (const track of streamRef.current?.getTracks() ?? []) {
+      track.stop()
+    }
     if (audioCtxRef.current?.state !== "closed") {
       audioCtxRef.current?.close()
     }
     if (timerRef.current) clearInterval(timerRef.current)
+
+    // Finalize the recording on the server
+    const currentRecordingId = recordingIdRef.current
+    if (currentRecordingId) {
+      try {
+        await finalizeRecording(currentRecordingId, chunkIndexRef.current)
+      } catch {
+        // Non-critical — recording is already saved via chunks
+      }
+    }
 
     processorRef.current = null
     audioCtxRef.current = null
@@ -222,11 +266,13 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     setChunks([])
   }, [chunks])
 
-  // cleanup on unmount
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
       processorRef.current?.disconnect()
-      streamRef.current?.getTracks().forEach((t) => t.stop())
+      for (const track of streamRef.current?.getTracks() ?? []) {
+        track.stop()
+      }
       if (audioCtxRef.current?.state !== "closed") {
         audioCtxRef.current?.close()
       }
@@ -234,5 +280,17 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     }
   }, [])
 
-  return { status, start, stop, pause, resume, chunks, elapsed, stream, clearChunks }
+  return {
+    status,
+    start,
+    stop,
+    pause,
+    resume,
+    chunks,
+    elapsed,
+    stream,
+    clearChunks,
+    recordingId,
+    opfsAvailable: isOPFSAvailable(),
+  }
 }

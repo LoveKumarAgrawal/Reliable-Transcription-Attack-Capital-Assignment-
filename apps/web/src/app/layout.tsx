@@ -16,8 +16,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "my-better-t-app",
-  description: "my-better-t-app",
+  title: "Reliable Recording Pipeline",
+  description: "Record and upload audio with guaranteed chunk delivery — OPFS buffered, S3 stored, DB acknowledged.",
 };
 
 export default function RootLayout({

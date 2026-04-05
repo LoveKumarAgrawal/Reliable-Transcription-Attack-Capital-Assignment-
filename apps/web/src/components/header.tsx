@@ -6,8 +6,9 @@ import { ModeToggle } from "./mode-toggle";
 export default function Header() {
   const links = [
     { to: "/", label: "Home" },
-    { to: "/recorder", label: "Recorder" },
-  ] as const;
+    { to: "/recorder", label: "Mic Recorder" },
+    { to: "/upload", label: "Upload File" },
+  ];
 
   return (
     <div>
@@ -15,7 +16,8 @@ export default function Header() {
         <nav className="flex gap-4 text-lg">
           {links.map(({ to, label }) => {
             return (
-              <Link key={to} href={to}>
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              <Link key={to} href={to as any}>
                 {label}
               </Link>
             );
